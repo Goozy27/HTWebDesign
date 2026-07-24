@@ -1,0 +1,18 @@
+# Generated key material and topologies — never commit private keys!
+topology/
+topo/
+*.node.json
+node*.json
+directory.json
+
+# Logs / scratch
+*.log
+site/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/

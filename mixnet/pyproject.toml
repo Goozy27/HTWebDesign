@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mixnet-overlay"
+version = "0.1.0"
+description = "A mixnet-inspired onion-routing overlay with a local SOCKS5 front end"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["cryptography>=41.0"]
+
+[project.scripts]
+mixnet = "mixnet.cli:main"
+
+[tool.setuptools]
+packages = ["mixnet"]

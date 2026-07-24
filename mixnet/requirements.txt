@@ -1,0 +1,2 @@
+# Runtime dependency. Pulls in cffi automatically.
+cryptography>=41.0
