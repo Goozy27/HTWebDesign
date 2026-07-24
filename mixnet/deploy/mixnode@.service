@@ -1,0 +1,40 @@
+# systemd template unit for a mix node.
+#
+#   sudo cp deploy/mixnode@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now mixnode@relay1
+#
+# The instance name (%i, here "relay1") selects /etc/mixnet/%i.json.
+[Unit]
+Description=mixnet mix node (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mixnet
+Group=mixnet
+ExecStart=/opt/mixnet/venv/bin/python -m mixnet node --config /etc/mixnet/%i.json
+Restart=on-failure
+RestartSec=3
+
+# --- hardening -------------------------------------------------------------
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+# The node only reads its config; nothing on disk needs to be writable.
+ReadOnlyPaths=/etc/mixnet
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

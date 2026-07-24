@@ -64,22 +64,50 @@ class Directory:
 
 @dataclass
 class NodeConfig:
-    """Everything a running mix node needs: its identity and where to listen."""
+    """Everything a running mix node needs: its identity and where to listen.
+
+    ``host``/``port`` are the *listen* (bind) address.  On a real server you bind
+    to ``0.0.0.0`` but must advertise a *public* address in the directory so
+    clients and other nodes can reach you.  ``advertise_host``/``advertise_port``
+    hold that public address; when unset they fall back to the listen address
+    (handy for local testing where they are the same).
+    """
 
     name: str
     host: str
     port: int
     private_key: bytes
+    advertise_host: str | None = None
+    advertise_port: int | None = None
 
     @property
     def public_key(self) -> bytes:
         return public_from_private(self.private_key)
+
+    @property
+    def adv_host(self) -> str:
+        return self.advertise_host or self.host
+
+    @property
+    def adv_port(self) -> int:
+        return self.advertise_port if self.advertise_port is not None else self.port
+
+    def public_info(self) -> NodeInfo:
+        """The public directory entry (safe to share; no private key)."""
+        return NodeInfo(
+            name=self.name,
+            host=self.adv_host,
+            port=self.adv_port,
+            public_key=self.public_key,
+        )
 
     def to_json(self) -> dict:
         return {
             "name": self.name,
             "host": self.host,
             "port": self.port,
+            "advertise_host": self.advertise_host,
+            "advertise_port": self.advertise_port,
             "private_key": self.private_key.hex(),
         }
 
@@ -99,9 +127,24 @@ class NodeConfig:
             host=obj["host"],
             port=int(obj["port"]),
             private_key=bytes.fromhex(obj["private_key"]),
+            advertise_host=obj.get("advertise_host"),
+            advertise_port=obj.get("advertise_port"),
         )
 
 
-def generate_node(name: str, host: str, port: int) -> NodeConfig:
+def generate_node(
+    name: str,
+    host: str,
+    port: int,
+    advertise_host: str | None = None,
+    advertise_port: int | None = None,
+) -> NodeConfig:
     private_key, _ = generate_identity()
-    return NodeConfig(name=name, host=host, port=port, private_key=private_key)
+    return NodeConfig(
+        name=name,
+        host=host,
+        port=port,
+        private_key=private_key,
+        advertise_host=advertise_host,
+        advertise_port=advertise_port,
+    )

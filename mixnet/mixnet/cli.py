@@ -2,20 +2,24 @@
 
 Commands
 --------
-gen-topology   Generate N node key files plus a directory.json for testing.
-keygen         Generate a single node config file.
-node           Run one mix node from a node config file.
-client         Run the local SOCKS5 client against a directory.
-demo           Run a self-contained in-process end-to-end test.
+gen-topology     Generate N node key files plus a directory.json for testing.
+keygen           Generate one node's private config + a public info file.
+make-directory   Merge public node info files into a directory.json.
+check-directory  Probe every node in a directory (reachability + key match).
+node             Run one mix node from a node config file.
+client           Run the local SOCKS5 client against a directory.
+demo             Run a self-contained in-process end-to-end test.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 from pathlib import Path
 
+from .admin import check_directory
 from .client import MixClient
 from .directory import Directory, NodeConfig, NodeInfo, generate_node
 from .node import MixNode
@@ -29,6 +33,13 @@ def _setup_logging(verbose: bool) -> None:
     )
 
 
+def _split_hostport(value: str, default_host: str = "0.0.0.0") -> tuple[str, int]:
+    host, sep, port = value.rpartition(":")
+    if not sep:
+        raise ValueError(f"expected host:port, got {value!r}")
+    return (host or default_host), int(port)
+
+
 # --------------------------------------------------------------------------- #
 def cmd_gen_topology(args: argparse.Namespace) -> None:
     out = Path(args.out_dir)
@@ -38,7 +49,7 @@ def cmd_gen_topology(args: argparse.Namespace) -> None:
         name = f"node{i + 1}"
         cfg = generate_node(name, args.host, args.base_port + i)
         cfg.save(out / f"{name}.json")
-        nodes.append(NodeInfo(name=name, host=args.host, port=cfg.port, public_key=cfg.public_key))
+        nodes.append(cfg.public_info())
     Directory(nodes=nodes).save(out / "directory.json")
     print(f"Wrote {args.count} node configs and directory.json to {out}/")
     print("Start the nodes, then run the client, e.g.:")
@@ -48,14 +59,56 @@ def cmd_gen_topology(args: argparse.Namespace) -> None:
 
 
 def cmd_keygen(args: argparse.Namespace) -> None:
-    cfg = generate_node(args.name, args.host, args.port)
+    listen_host, listen_port = _split_hostport(args.listen)
+    if args.advertise:
+        if ":" in args.advertise:
+            adv_host, adv_port = _split_hostport(args.advertise)
+        else:
+            adv_host, adv_port = args.advertise, listen_port
+    else:
+        adv_host, adv_port = listen_host, listen_port
+
+    cfg = generate_node(args.name, listen_host, listen_port, adv_host, adv_port)
     cfg.save(args.out)
-    print(f"Wrote node config to {args.out}")
-    print(f"Public key: {cfg.public_key.hex()}")
+    info = cfg.public_info()
+    print(f"Wrote PRIVATE node config to {args.out}  (keep this on the server, chmod 600)")
+    if args.pub_out:
+        Path(args.pub_out).write_text(json.dumps(info.to_json(), indent=2))
+        print(f"Wrote PUBLIC node info to  {args.pub_out}  (share this to build the directory)")
+    print(f"  name:       {info.name}")
+    print(f"  advertise:  {info.host}:{info.port}")
+    print(f"  public key: {info.public_key.hex()}")
+    if info.host in {"0.0.0.0", "127.0.0.1", "localhost", "::"}:
+        print(
+            "  WARNING: advertise address is not publicly reachable; pass "
+            "--advertise <public-ip>:<port> for a real deployment."
+        )
+
+
+def cmd_make_directory(args: argparse.Namespace) -> None:
+    nodes: list[NodeInfo] = []
+    for path in args.pubs:
+        nodes.append(NodeInfo.from_json(json.loads(Path(path).read_text())))
+    Directory(nodes=nodes).save(args.out)
+    print(f"Wrote directory with {len(nodes)} nodes to {args.out}:")
+    for n in nodes:
+        print(f"  {n.name:<16} {n.host}:{n.port}")
+    if len(nodes) < 3:
+        print("NOTE: a meaningful path needs at least 3 independent nodes.")
+
+
+def cmd_check_directory(args: argparse.Namespace) -> None:
+    directory = Directory.load(args.directory)
+    print(f"Probing {len(directory.nodes)} nodes from {args.directory} ...")
+    ok = asyncio.run(check_directory(directory, timeout=args.timeout))
+    print("All nodes reachable and authenticated." if ok else "Some nodes FAILED.")
+    raise SystemExit(0 if ok else 1)
 
 
 def cmd_node(args: argparse.Namespace) -> None:
     cfg = NodeConfig.load(args.config)
+    if args.listen:
+        cfg.host, cfg.port = _split_hostport(args.listen)
     node = MixNode(
         cfg,
         mix_delay_mean=args.mix_delay,
@@ -110,15 +163,27 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--out-dir", default="topology")
     g.set_defaults(func=cmd_gen_topology)
 
-    k = sub.add_parser("keygen", help="generate a single node config")
+    k = sub.add_parser("keygen", help="generate one node's private config + public info")
     k.add_argument("--name", required=True)
-    k.add_argument("--host", default="0.0.0.0")
-    k.add_argument("--port", type=int, required=True)
-    k.add_argument("--out", required=True)
+    k.add_argument("--listen", default="0.0.0.0:9001", help="bind address host:port")
+    k.add_argument("--advertise", default="", help="public address host[:port] for the directory")
+    k.add_argument("--out", required=True, help="path for the PRIVATE node config")
+    k.add_argument("--pub-out", default="", help="path for the PUBLIC node info (to share)")
     k.set_defaults(func=cmd_keygen)
+
+    m = sub.add_parser("make-directory", help="merge public node info files into a directory")
+    m.add_argument("pubs", nargs="+", help="public node info JSON files")
+    m.add_argument("--out", default="directory.json")
+    m.set_defaults(func=cmd_make_directory)
+
+    cd = sub.add_parser("check-directory", help="probe every node (reachability + key match)")
+    cd.add_argument("--directory", required=True)
+    cd.add_argument("--timeout", type=float, default=5.0)
+    cd.set_defaults(func=cmd_check_directory)
 
     n = sub.add_parser("node", help="run a mix node")
     n.add_argument("--config", required=True)
+    n.add_argument("--listen", default="", help="override bind address host:port")
     n.add_argument("--mix-delay", type=float, default=0.005, help="mean mixing delay (s)")
     n.add_argument("--cover-interval", type=float, default=2.0, help="mean cover-traffic gap (s)")
     n.add_argument("--no-cover", action="store_true", help="disable link cover traffic")

@@ -1,0 +1,14 @@
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+tests/
+topology/
+topo/
+*.log
+site/
+*.node.json
+node*.json
+directory.json
+.git/

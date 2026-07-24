@@ -1,0 +1,98 @@
+# Local "distributed" mixnet: three nodes in three separate containers, each
+# with its own network namespace and IP, reachable by Docker DNS name.  This is
+# the closest thing to a real multi-server deployment you can run on one host.
+#
+#   docker compose build
+#   docker compose up -d                 # init + node1 + node2 + node3
+#   docker compose run --rm check        # verify all nodes (handshake ping)
+#   docker compose --profile proxy up -d # add the SOCKS5 client + a target site
+#   curl --socks5-hostname localhost:1080 http://target:8080/probe.txt
+#
+# `--socks5-hostname` makes the *exit* node resolve "target" via Docker DNS,
+# proving that DNS and the payload both travel through the circuit.
+name: mixnet-testnet
+
+services:
+  # One-shot: generate three node identities (advertising their Docker DNS
+  # names) and assemble the directory into the shared volume.
+  init:
+    build: .
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        cd /config
+        if [ ! -f directory.json ]; then
+          for n in node1 node2 node3; do
+            python -m mixnet keygen --name "$$n" --listen 0.0.0.0:9001 \
+              --advertise "$$n:9001" --out "$$n.json" --pub-out "$$n.pub.json"
+          done
+          python -m mixnet make-directory node1.pub.json node2.pub.json node3.pub.json \
+            --out directory.json
+        fi
+    volumes:
+      - mixcfg:/config
+    restart: "no"
+
+  node1: &node
+    build: .
+    command: ["node", "--config", "/config/node1.json"]
+    volumes:
+      - mixcfg:/config
+    networks: [mix]
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+  node2:
+    <<: *node
+    command: ["node", "--config", "/config/node2.json"]
+  node3:
+    <<: *node
+    command: ["node", "--config", "/config/node3.json"]
+
+  # Admin check (run on demand): probe every node from inside the network.
+  check:
+    build: .
+    command: ["check-directory", "--directory", "/config/directory.json"]
+    volumes:
+      - mixcfg:/config
+    networks: [mix]
+    depends_on: [node1, node2, node3]
+    profiles: [check]
+
+  # SOCKS5 client, published to the host on 1080.
+  client:
+    build: .
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        until python -m mixnet check-directory --directory /config/directory.json; do
+          echo "waiting for nodes..."; sleep 1
+        done
+        exec python -m mixnet client --directory /config/directory.json \
+          --listen 0.0.0.0:1080 --hops 3
+    volumes:
+      - mixcfg:/config
+    networks: [mix]
+    ports: ["1080:1080"]
+    depends_on: [node1, node2, node3]
+    profiles: [proxy]
+
+  # A tiny target "website" reachable only from inside the mix network, so the
+  # exit node has to resolve and fetch it.
+  target:
+    image: python:3.12-slim
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        echo "DOCKER-MIXNET-OK" > /srv/probe.txt
+        cd /srv && python -m http.server 8080
+    networks: [mix]
+    profiles: [proxy]
+
+volumes:
+  mixcfg:
+
+networks:
+  mix:
+    driver: bridge

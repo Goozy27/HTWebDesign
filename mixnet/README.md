@@ -141,42 +141,77 @@ python -m mixnet client --directory topology/directory.json --listen 127.0.0.1:1
 
 ## Echtes Deployment (verteilte Knoten = echter Schutz)
 
-1. **Auf jedem Server** einen Knoten-Schlüssel erzeugen (der private Schlüssel
-   bleibt auf dem Server):
+Das Prinzip: Auf jedem Server wird **ein privater Schlüssel erzeugt, der den
+Server nie verlässt**. Geteilt wird nur die *öffentliche* Info-Datei
+(`*.pub.json`). Aus allen öffentlichen Dateien baust du die `directory.json`,
+die dein PC-Client benutzt. Wichtig ist die Trennung von **Listen-Adresse**
+(`0.0.0.0:9001`, worauf der Knoten bindet) und **Advertise-Adresse**
+(deine öffentliche IP, unter der andere den Knoten erreichen).
 
-   ```bash
-   python -m mixnet keygen --name node-fra --host 0.0.0.0 --port 9001 --out node-fra.json
-   # gibt den öffentlichen Schlüssel aus
-   ```
+Nimm **mindestens 3 Server bei unterschiedlichen Betreibern in
+unterschiedlichen Netzen/Ländern**. Drei Server, die alle dir gehören,
+verteilen kein Vertrauen und geben dir keine echte Anonymität.
 
-2. **Knoten starten** (z. B. hinter systemd) auf jedem Server:
+### Weg A — systemd (empfohlen für echte Server)
 
-   ```bash
-   python -m mixnet node --config node-fra.json
-   ```
+Auf **jedem** Server das Repo klonen und den Installer laufen lassen:
 
-3. **Eine `directory.json` bauen**, die alle Knoten mit *öffentlicher*
-   Adresse und *öffentlichem* Schlüssel auflistet. Format:
+```bash
+# Server 1 (Frankfurt, öffentliche IP 203.0.113.10)
+sudo deploy/install-node.sh --name relay-fra --port 9001 --advertise 203.0.113.10
+# Server 2 (Amsterdam)
+sudo deploy/install-node.sh --name relay-ams --port 9001 --advertise 198.51.100.7
+# Server 3 (Warschau)
+sudo deploy/install-node.sh --name relay-waw --port 9001 --advertise 192.0.2.44
+```
 
-   ```json
-   {
-     "nodes": [
-       {"name": "node-fra", "host": "203.0.113.10", "port": 9001, "public_key": "…hex…"},
-       {"name": "node-ams", "host": "198.51.100.7", "port": 9001, "public_key": "…hex…"},
-       {"name": "node-waw", "host": "192.0.2.44",   "port": 9001, "public_key": "…hex…"}
-     ]
-   }
-   ```
+Der Installer legt einen System-User `mixnet` an, installiert das Paket in
+`/opt/mixnet/venv`, erzeugt den Schlüssel (privat unter `/etc/mixnet/…`,
+`chmod 600`), startet den gehärteten Dienst `mixnode@<name>` und öffnet den
+Port. Er schreibt außerdem `./<name>.pub.json` — **diese Datei einsammeln**.
 
-4. **Auf deinem PC** den Client mit dieser Directory starten:
+Dann auf **deinem PC** die eingesammelten öffentlichen Dateien
+zusammenführen, prüfen und den Client starten:
 
-   ```bash
-   python -m mixnet client --directory directory.json --listen 127.0.0.1:1080 --hops 3
-   ```
+```bash
+mixnet make-directory relay-fra.pub.json relay-ams.pub.json relay-waw.pub.json --out directory.json
+mixnet check-directory --directory directory.json        # Erreichbarkeit + Schlüssel prüfen
+mixnet client --directory directory.json --listen 127.0.0.1:1080 --hops 3
+```
 
-Für sinnvolle Nicht-Verkettbarkeit sollten die Knoten von **unterschiedlichen
-Betreibern** in **unterschiedlichen Netzen/Ländern** stehen. Drei Server, die
-dir alle selbst gehören, verteilen kein Vertrauen.
+`check-directory` macht mit jedem Knoten einen echten Handshake und schlägt
+fehl, wenn ein Knoten nicht erreichbar ist **oder** einen anderen Schlüssel
+präsentiert als in der Directory steht (schützt vor untergeschobenen Knoten).
+
+### Weg B — manuell / ohne systemd
+
+Auf jedem Server:
+
+```bash
+python -m mixnet keygen --name relay-fra --listen 0.0.0.0:9001 \
+    --advertise 203.0.113.10:9001 --out relay-fra.json --pub-out relay-fra.pub.json
+python -m mixnet node --config relay-fra.json
+```
+
+Dann `*.pub.json` einsammeln und wie oben `make-directory` /
+`check-directory` / `client` ausführen.
+
+### Weg C — Docker Compose (verteiltes Testnetz auf einer Maschine)
+
+Drei Knoten in drei **getrennten Containern** (eigene Netz-Namespaces/IPs),
+per Docker-DNS erreichbar — zum Ausprobieren des verteilten Aufbaus:
+
+```bash
+docker compose build
+docker compose up -d                      # init erzeugt Keys + directory, startet node1..3
+docker compose run --rm check             # Handshake-Ping gegen alle Knoten
+docker compose --profile proxy up -d      # SOCKS-Client (Port 1080) + Test-Ziel „target"
+curl --socks5-hostname localhost:1080 http://target:8080/probe.txt   # -> DOCKER-MIXNET-OK
+```
+
+Der Name `target` wird dabei erst vom **Exit-Knoten** aufgelöst — Beweis, dass
+DNS und Nutzdaten durch den Circuit laufen. (Für echten Schutz gehören die
+Knoten auf getrennte Maschinen, nicht in Container auf einem Host.)
 
 ---
 
@@ -254,16 +289,34 @@ mixnet/
 ├── mixnet/
 │   ├── crypto.py      X25519-Handshake, HKDF, geschichtete AEAD
 │   ├── protocol.py    Wire-Format: Link-Frames & feste Relay-Zellen
-│   ├── directory.py   Knoten-Directory & Schlüsseldateien
+│   ├── directory.py   Knoten-Directory, Schlüssel, Listen-/Advertise-Adressen
 │   ├── node.py        Mix-Knoten (Onion-Peeling, Mixing, Cover, Exit)
 │   ├── client.py      Circuit-Aufbau + SOCKS5-Proxy + Stream-Multiplexing
+│   ├── admin.py       Directory-Prüfung (Handshake-Ping je Knoten)
 │   ├── demo.py        In-Process-End-to-End-Test
 │   └── cli.py         Kommandozeile (python -m mixnet …)
-├── tests/             Unit- und Integrationstests
-├── run_local.sh       lokale 3-Knoten-Topologie starten
-├── run_tests.py       Testrunner ohne pytest
+├── deploy/
+│   ├── mixnode@.service   gehärtete systemd-Unit
+│   └── install-node.sh    Ein-Kommando-Installer für Debian/Ubuntu-Server
+├── Dockerfile          Container-Image für Knoten/Client
+├── docker-compose.yml  verteiltes 3-Knoten-Testnetz (getrennte Container)
+├── tests/              Unit- und Integrationstests
+├── run_local.sh        lokale 3-Knoten-Topologie starten
+├── run_tests.py        Testrunner ohne pytest
 └── requirements.txt
 ```
+
+### Kommandoübersicht
+
+| Kommando                     | Zweck                                                  |
+|------------------------------|--------------------------------------------------------|
+| `keygen`                     | privaten Knoten-Schlüssel + öffentliche Info erzeugen  |
+| `make-directory`             | `*.pub.json` zu einer `directory.json` zusammenführen  |
+| `check-directory`            | jeden Knoten per Handshake prüfen (Erreichbarkeit+Key) |
+| `node`                       | einen Mix-Knoten betreiben                             |
+| `client`                     | lokalen SOCKS5-Proxy starten                           |
+| `gen-topology`               | lokale Test-Topologie (Keys + Directory) erzeugen      |
+| `demo`                       | In-Process-End-to-End-Test                             |
 
 ---
 
